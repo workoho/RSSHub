@@ -101,12 +101,12 @@ describe('classifyFailure', () => {
 
     it('names a document the route cannot read', () => {
         expect(classifyFailure(new RouteFailureError('parse-error', 'changed'))).toEqual({ reason: 'parse-error' });
-        expect(classifyFailure(new TypeError('x is undefined'))).toEqual({ reason: 'parse-error' });
-        expect(classifyFailure(new SyntaxError('Unexpected token'))).toEqual({ reason: 'parse-error' });
     });
 
-    it('gives no reason for anything else', () => {
+    it('gives no reason for anything else, a bug in a route included', () => {
         expect(classifyFailure(new Error('this route is empty'))).toBeUndefined();
+        expect(classifyFailure(new TypeError('x is undefined'))).toBeUndefined();
+        expect(classifyFailure(new SyntaxError('Unexpected token'))).toBeUndefined();
         expect(classifyFailure('text')).toBeUndefined();
         expect(classifyFailure(null)).toBeUndefined();
     });
@@ -140,6 +140,21 @@ describe('a route that fails', () => {
         const response = await app.request(routes[0].path);
         expect(response.status).toBe(503);
         expect(response.headers.get(reasonHeader)).toBe('parse-error');
+    });
+
+    it('names the status, not a parse error, when a JSON source answers with an error page, and tries again first', async () => {
+        let requests = 0;
+        server.use(
+            http.get(routes[0].source, () => {
+                requests++;
+                return HttpResponse.html('<html>Bad gateway</html>', { status: 502 });
+            })
+        );
+        const response = await app.request(routes[0].path);
+        expect(response.status).toBe(503);
+        expect(response.headers.get(reasonHeader)).toBe('upstream-status');
+        expect(response.headers.get(upstreamStatusHeader)).toBe('502');
+        expect(requests).toBe(2);
     });
 
     it('answers 503 with a parse error when the source is no feed', async () => {

@@ -6,10 +6,12 @@ export const reasonHeader = 'RSSHub-Error-Reason';
 export const upstreamStatusHeader = 'RSSHub-Error-Upstream-Status';
 
 // A reader that waits 15 seconds for the feed gets the reason instead of
-// its own timeout: two attempts and the pause between them stay below that.
+// its own timeout: two attempts and the pause between them stay below that,
+// and so does the deadline for the whole read, body included.
 const upstreamTimeout = 6000;
 const upstreamRetry = 1;
 const upstreamRetryDelay = 500;
+const upstreamDeadline = 13000;
 
 const timeoutNames = new Set(['TimeoutError', 'AbortError', 'HeadersTimeoutError', 'BodyTimeoutError', 'ConnectTimeoutError']);
 const timeoutCodes = new Set(['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
@@ -33,7 +35,8 @@ const timedOut = (error: unknown, depth = 0): boolean => {
 /**
  * Why a route failed, when the error says so: a request to the source that
  * timed out, was answered with an error status or reached nobody, or a
- * document that is not what the route reads. Anything else has no reason.
+ * document the route itself refused (`RouteFailureError`). Anything else has
+ * no reason: a bug in a route is not the source's fault.
  */
 export const classifyFailure = (error: unknown): Failure | undefined => {
     if (!error || typeof error !== 'object') {
@@ -55,39 +58,49 @@ export const classifyFailure = (error: unknown): Failure | undefined => {
     if (name === 'TimeoutError') {
         return { reason: 'upstream-timeout' };
     }
-    if (error instanceof TypeError || error instanceof SyntaxError) {
-        return { reason: 'parse-error' };
-    }
 };
 
 /**
  * The source's document for a route that names its failures: bounded in time,
  * and a document that is not the expected kind is a parse error, not a crash
- * further down.
+ * further down. The document is always read as text, so an error status is
+ * seen, and retried, before anything is parsed: a source that serves JSON as
+ * text/plain is still parsed, and an error page is never taken for bad JSON.
  */
 export const fetchUpstream = async <T = string>(url: string, options: { query?: Record<string, string | number>; responseType?: 'json' | 'text' } = {}): Promise<T> => {
-    const responseType = options.responseType ?? 'text';
-    const data = await ofetch(url, {
+    const request = ofetch(url, {
         query: options.query,
-        // A source that serves JSON as text/plain is still parsed.
-        parseResponse: responseType === 'json' ? parseJson : undefined,
-        responseType: responseType === 'json' ? undefined : 'text',
+        responseType: 'text',
         timeout: upstreamTimeout,
         retry: upstreamRetry,
         retryDelay: upstreamRetryDelay,
     });
+    const text = await withDeadline(request, new URL(url).host);
 
-    if (responseType === 'text' && typeof data !== 'string') {
+    if (typeof text !== 'string') {
         throw new RouteFailureError('parse-error', `The source at ${new URL(url).host} did not answer with text.`);
     }
-    return data as T;
-};
-
-function parseJson(text: string) {
+    if (options.responseType !== 'json') {
+        return text as T;
+    }
     try {
         return JSON.parse(text);
     } catch (error) {
-        throw new RouteFailureError('parse-error', 'The source did not answer with JSON.', { cause: error });
+        throw new RouteFailureError('parse-error', `The source at ${new URL(url).host} did not answer with JSON.`, { cause: error });
+    }
+};
+
+// ofetch's timeout ends when the headers arrive; a source that then stalls
+// its body is cut off here. The request itself is left to end on its own.
+async function withDeadline<T>(request: Promise<T>, host: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new RouteFailureError('upstream-timeout', `The source at ${host} did not answer within ${upstreamDeadline / 1000} seconds.`)), upstreamDeadline);
+    });
+    try {
+        return await Promise.race([request, deadline]);
+    } finally {
+        clearTimeout(timer);
     }
 }
 
