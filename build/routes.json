@@ -40361,9 +40361,16 @@
           "program-update"
         ],
         "example": "/easylife365/changelogs",
-        "maintainers": [
-          "dein-github-name"
+        "maintainers": [],
+        "radar": [
+          {
+            "source": [
+              "docs.easylife365.cloud/changelogs"
+            ],
+            "target": "/changelogs"
+          }
         ],
+        "url": "docs.easylife365.cloud/changelogs",
         "location": "changelogs.ts",
         "module": "() => import('@/routes/easylife365/changelogs.ts')"
       }

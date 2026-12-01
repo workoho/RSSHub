@@ -15951,6 +15951,19 @@
       }
     ]
   },
+  "easylife365.cloud": {
+    "_name": "EasyLife 365",
+    "docs": [
+      {
+        "title": "Changelogs",
+        "docs": "https://docs.rsshub.app/routes/program-update",
+        "source": [
+          "/changelogs"
+        ],
+        "target": "/easylife365/changelogs"
+      }
+    ]
+  },
   "easynomad.cn": {
     "_name": "轻松游牧-远程工作聚集地",
     ".": [
