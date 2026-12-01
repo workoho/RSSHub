@@ -77,7 +77,8 @@ async function handler(ctx) {
         throw new TypeError('Failed to fetch Microsoft 365 Message Center archive data.');
     }
 
-    const item = [...messages.filter(isMessageCenterMessage)]
+    const item = messages
+        .filter((message) => isMessageCenterMessage(message))
         .toSorted((a, b) => getTimestamp(b) - getTimestamp(a))
         .slice(0, pageSize)
         .map((message): DataItem => {
