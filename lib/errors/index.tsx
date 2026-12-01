@@ -56,6 +56,8 @@ export const errorHandler: ErrorHandler = (error, ctx) => {
         case 'HTTPError':
         case 'RequestError':
         case 'FetchError':
+            // The header middleware set a public max-age for the feed; a failure is not kept.
+            ctx.header('Cache-Control', 'no-store');
             ctx.status(503);
             break;
         case 'RequestInProgressError':
@@ -70,13 +72,16 @@ export const errorHandler: ErrorHandler = (error, ctx) => {
             errorMessage += 'The route does not exist or has been deleted.';
             break;
         default:
+            ctx.header('Cache-Control', 'no-store');
             ctx.status(503);
             break;
     }
     const failure = classifyFailure(error);
     if (failure) {
         ctx.header(reasonHeader, failure.reason);
-        failure.upstreamStatus && ctx.header(upstreamStatusHeader, String(failure.upstreamStatus));
+        if (failure.upstreamStatus) {
+            ctx.header(upstreamStatusHeader, String(failure.upstreamStatus));
+        }
     }
     const message = `${error.name}: ${errorMessage}`;
 

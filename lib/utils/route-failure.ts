@@ -6,12 +6,11 @@ export const reasonHeader = 'RSSHub-Error-Reason';
 export const upstreamStatusHeader = 'RSSHub-Error-Upstream-Status';
 
 // A reader that waits 15 seconds for the feed gets the reason instead of
-// its own timeout: two attempts and the pause between them stay below that,
-// and so does the deadline for the whole read, body included.
+// its own timeout: two attempts, each with its body, and the pause between
+// them stay below that.
 const upstreamTimeout = 6000;
-const upstreamRetry = 1;
 const upstreamRetryDelay = 500;
-const upstreamDeadline = 13000;
+const upstreamRetryStatuses = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 const timeoutNames = new Set(['TimeoutError', 'AbortError', 'HeadersTimeoutError', 'BodyTimeoutError', 'ConnectTimeoutError']);
 const timeoutCodes = new Set(['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
@@ -28,8 +27,9 @@ const timedOut = (error: unknown, depth = 0): boolean => {
     if (!error || typeof error !== 'object' || depth > 5) {
         return false;
     }
-    const { name, code, cause } = error as { name?: unknown; code?: unknown; cause?: unknown };
-    return (typeof name === 'string' && timeoutNames.has(name)) || (typeof code === 'string' && timeoutCodes.has(code)) || timedOut(cause, depth + 1);
+    // A connect to a host with several addresses fails as an AggregateError, one error an address.
+    const { name, code, cause, errors } = error as { name?: unknown; code?: unknown; cause?: unknown; errors?: unknown };
+    return (typeof name === 'string' && timeoutNames.has(name)) || (typeof code === 'string' && timeoutCodes.has(code)) || timedOut(cause, depth + 1) || (Array.isArray(errors) && errors.some((inner) => timedOut(inner, depth + 1)));
 };
 
 /**
@@ -67,15 +67,8 @@ export const classifyFailure = (error: unknown): Failure | undefined => {
  * seen, and retried, before anything is parsed: a source that serves JSON as
  * text/plain is still parsed, and an error page is never taken for bad JSON.
  */
-export const fetchUpstream = async <T = string>(url: string, options: { query?: Record<string, string | number>; responseType?: 'json' | 'text' } = {}): Promise<T> => {
-    const request = ofetch(url, {
-        query: options.query,
-        responseType: 'text',
-        timeout: upstreamTimeout,
-        retry: upstreamRetry,
-        retryDelay: upstreamRetryDelay,
-    });
-    const text = await withDeadline(request, new URL(url).host);
+export const fetchUpstream = async <T = string>(url: string, options: { query?: Record<string, string | number>; responseType?: 'json' | 'text'; timeout?: number } = {}): Promise<T> => {
+    const text = await readWithRetry(url, options.query, options.timeout ?? upstreamTimeout);
 
     if (typeof text !== 'string') {
         throw new RouteFailureError('parse-error', `The source at ${new URL(url).host} did not answer with text.`);
@@ -90,18 +83,37 @@ export const fetchUpstream = async <T = string>(url: string, options: { query?: 
     }
 };
 
-// ofetch's timeout ends when the headers arrive; a source that then stalls
-// its body is cut off here. The request itself is left to end on its own.
-async function withDeadline<T>(request: Promise<T>, host: string): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new RouteFailureError('upstream-timeout', `The source at ${host} did not answer within ${upstreamDeadline / 1000} seconds.`)), upstreamDeadline);
-    });
+// One attempt, headers and body, within `timeout`. ofetch's own timeout ends
+// when the headers arrive, so the signal is ours: it aborts the request
+// itself, and a source that stalls its body leaves no connection behind.
+async function readOnce(url: string, query: Record<string, string | number> | undefined, timeout: number): Promise<unknown> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new RouteFailureError('upstream-timeout', `The source at ${new URL(url).host} did not answer within ${timeout / 1000} seconds.`)), timeout);
     try {
-        return await Promise.race([request, deadline]);
+        return await ofetch(url, { query, responseType: 'text', signal: controller.signal, retry: 0 });
+    } catch (error) {
+        // An abort surfaces wrapped or bare, depending on where it hit.
+        throw controller.signal.aborted ? controller.signal.reason : error;
     } finally {
         clearTimeout(timer);
     }
+}
+
+const retryable = (error: unknown) => {
+    const failure = classifyFailure(error);
+    return failure !== undefined && failure.reason !== 'parse-error' && (failure.upstreamStatus === undefined || upstreamRetryStatuses.has(failure.upstreamStatus));
+};
+
+async function readWithRetry(url: string, query: Record<string, string | number> | undefined, timeout: number): Promise<unknown> {
+    try {
+        return await readOnce(url, query, timeout);
+    } catch (error) {
+        if (!retryable(error)) {
+            throw error;
+        }
+    }
+    await new Promise((resolve) => setTimeout(resolve, upstreamRetryDelay));
+    return readOnce(url, query, timeout);
 }
 
 /** Fails the route with a parse error when what it read holds no item. */

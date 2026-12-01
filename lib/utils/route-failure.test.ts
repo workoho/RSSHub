@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import { delay, http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import RouteFailureError, { routeFailureReasons } from '@/errors/types/route-failure';
 
@@ -12,7 +12,9 @@ const { default: server } = await import('@/setup.test');
 const mockedFetch = globalThis.fetch;
 const { default: app } = await import('@/app');
 const { default: ofetch } = await import('@/utils/ofetch');
-const { classifyFailure, reasonHeader, upstreamStatusHeader } = await import('@/utils/route-failure');
+const { classifyFailure, fetchUpstream, reasonHeader, upstreamStatusHeader } = await import('@/utils/route-failure');
+// The application's own fetch, for a test against a real listener.
+const appFetch = globalThis.fetch;
 globalThis.fetch = mockedFetch;
 
 // What a request failed with.
@@ -99,6 +101,17 @@ describe('classifyFailure', () => {
         expect(classifyFailure(error)).toEqual({ reason: 'upstream-unreachable' });
     });
 
+    it('names a connect that timed out on every address of the source', () => {
+        const connect = Object.assign(new AggregateError([Object.assign(new Error('v6'), { code: 'ETIMEDOUT' }), Object.assign(new Error('v4'), { code: 'ECONNREFUSED' })], 'connect failed'), { code: 'ETIMEDOUT' });
+        const inner = new AggregateError([Object.assign(new Error('v6'), { code: 'ENETUNREACH' }), Object.assign(new Error('v4'), { code: 'UND_ERR_CONNECT_TIMEOUT' })], 'connect failed');
+        const refused = new AggregateError([Object.assign(new Error('v4'), { code: 'ECONNREFUSED' })], 'connect failed');
+        const fetchError = (cause: unknown) => Object.assign(new Error('fetch failed', { cause: new TypeError('fetch failed', { cause }) }), { name: 'FetchError' });
+
+        expect(classifyFailure(fetchError(connect))).toEqual({ reason: 'upstream-timeout' });
+        expect(classifyFailure(fetchError(inner))).toEqual({ reason: 'upstream-timeout' });
+        expect(classifyFailure(fetchError(refused))).toEqual({ reason: 'upstream-unreachable' });
+    });
+
     it('names a document the route cannot read', () => {
         expect(classifyFailure(new RouteFailureError('parse-error', 'changed'))).toEqual({ reason: 'parse-error' });
     });
@@ -116,6 +129,53 @@ describe('classifyFailure', () => {
     });
 });
 
+describe('fetchUpstream', () => {
+    it('aborts a source that sends its headers and then stalls the body, on each of its two attempts', async () => {
+        // A real listener read with the application's own fetch: the mock server
+        // does not tie a body to the request's signal.
+        let requests = 0;
+        let closed = 0;
+        const listener = createServer((request, response) => {
+            requests++;
+            request.socket.on('close', () => closed++);
+            // Headers and a first chunk at once, then nothing.
+            response.writeHead(200, { 'Content-Type': 'application/json' });
+            response.write('{"items":');
+        });
+        await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+        const { port } = listener.address() as AddressInfo;
+
+        globalThis.fetch = appFetch;
+        try {
+            const started = Date.now();
+            const error = await rejection(fetchUpstream(`http://127.0.0.1:${port}/`, { responseType: 'json', timeout: 600 }));
+
+            expect(classifyFailure(error)).toEqual({ reason: 'upstream-timeout' });
+            expect(requests).toBe(2);
+            expect(Date.now() - started).toBeLessThan(5000);
+            // The connections are gone, not left to the client's own body timeout.
+            await vi.waitFor(() => expect(closed).toBe(2), { timeout: 2000 });
+        } finally {
+            globalThis.fetch = mockedFetch;
+            listener.closeAllConnections();
+            await new Promise((resolve) => listener.close(resolve));
+        }
+    });
+
+    it('does not try again when the source answers with a status that will not change', async () => {
+        let requests = 0;
+        server.use(
+            http.get('http://rsshub.test/forbidden', () => {
+                requests++;
+                return new HttpResponse('no', { status: 403 });
+            })
+        );
+        const error = await rejection(fetchUpstream('http://rsshub.test/forbidden'));
+        expect(classifyFailure(error)).toEqual({ reason: 'upstream-status', upstreamStatus: 403 });
+        expect(requests).toBe(1);
+    });
+});
+
 describe('a route that fails', () => {
     it('answers 503 with the status its source gave', async () => {
         server.use(http.get(routes[5].source, () => new HttpResponse(null, { status: 404 })));
@@ -123,6 +183,8 @@ describe('a route that fails', () => {
         expect(response.status).toBe(503);
         expect(response.headers.get(reasonHeader)).toBe('upstream-status');
         expect(response.headers.get(upstreamStatusHeader)).toBe('404');
+        // A proxy must not keep serving the failure for the feed's max-age.
+        expect(response.headers.get('cache-control')).toBe('no-store');
         expect(response.headers.get('content-type')?.toLowerCase()).toContain('charset=utf-8');
     });
 
