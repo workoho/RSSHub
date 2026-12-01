@@ -7,6 +7,7 @@ import { config } from '@/config';
 import { getDebugInfo, setDebugInfo } from '@/utils/debug-info';
 import logger from '@/utils/logger';
 import { requestMetric } from '@/utils/otel';
+import { classifyFailure, reasonHeader, upstreamStatusHeader } from '@/utils/route-failure';
 import Error from '@/views/error';
 
 import NotFoundError from './types/not-found';
@@ -55,6 +56,8 @@ export const errorHandler: ErrorHandler = (error, ctx) => {
         case 'HTTPError':
         case 'RequestError':
         case 'FetchError':
+            // The header middleware set a public max-age for the feed; a failure is not kept.
+            ctx.header('Cache-Control', 'no-store');
             ctx.status(503);
             break;
         case 'RequestInProgressError':
@@ -69,8 +72,16 @@ export const errorHandler: ErrorHandler = (error, ctx) => {
             errorMessage += 'The route does not exist or has been deleted.';
             break;
         default:
+            ctx.header('Cache-Control', 'no-store');
             ctx.status(503);
             break;
+    }
+    const failure = classifyFailure(error);
+    if (failure) {
+        ctx.header(reasonHeader, failure.reason);
+        if (failure.upstreamStatus) {
+            ctx.header(upstreamStatusHeader, String(failure.upstreamStatus));
+        }
     }
     const message = `${error.name}: ${errorMessage}`;
 

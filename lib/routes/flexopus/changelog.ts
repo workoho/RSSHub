@@ -1,8 +1,8 @@
 import { load } from 'cheerio';
 
 import type { Route } from '@/types';
-import ofetch from '@/utils/ofetch';
 import { parseDate } from '@/utils/parse-date';
+import { fetchUpstream, requireItems } from '@/utils/route-failure';
 
 const baseUrl = 'https://help.flexopus.com';
 const apiKey = 'c1841f6cc3813bc6405fcf7353';
@@ -33,15 +33,16 @@ export const route: Route = {
 };
 
 async function handler() {
-    const data = await ofetch(`${baseUrl}/en/ghost/api/content/posts/`, {
+    const data = await fetchUpstream<{ posts?: Array<Record<string, string>> }>(`${baseUrl}/en/ghost/api/content/posts/`, {
         query: {
             key: apiKey,
             filter: 'tag:hash-changelog',
             limit: 15,
         },
+        responseType: 'json',
     });
 
-    const items = data.posts.map((post) => {
+    const items = requireItems(Array.isArray(data?.posts) ? data.posts : [], 'changelog posts').map((post) => {
         const $ = load(post.html || '');
         $('[referrerpolicy]').removeAttr('referrerpolicy');
         $('.kg-callout-card-accent').remove();

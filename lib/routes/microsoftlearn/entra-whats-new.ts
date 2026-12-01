@@ -1,7 +1,7 @@
 import { load } from 'cheerio';
 
-import got from '@/utils/got';
 import { parseDate } from '@/utils/parse-date';
+import { fetchUpstream, requireItems } from '@/utils/route-failure';
 
 export const route = {
     path: '/entra/whats-new',
@@ -12,8 +12,8 @@ export const route = {
     handler: async () => {
         const currentUrl = 'https://learn.microsoft.com/en-us/entra/fundamentals/whats-new';
 
-        const response = await got(currentUrl);
-        const $ = load(response.data);
+        const page = await fetchUpstream(currentUrl);
+        const $ = load(page);
 
         const item: Array<{
             title: string;
@@ -75,7 +75,7 @@ export const route = {
         return {
             title: 'Microsoft Entra releases and announcements',
             link: currentUrl,
-            item,
+            item: requireItems(item, 'announcements'),
         };
     },
 };
