@@ -1,7 +1,7 @@
 import { load } from 'cheerio';
 
 import type { Route } from '@/types';
-import got from '@/utils/got';
+import { fetchUpstream, requireItems } from '@/utils/route-failure';
 
 export const route: Route = {
     path: '/intune/in-development',
@@ -12,8 +12,8 @@ export const route: Route = {
     handler: async () => {
         const currentUrl = 'https://learn.microsoft.com/en-us/intune/whats-new/in-development';
 
-        const response = await got(currentUrl);
-        const $ = load(response.data);
+        const page = await fetchUpstream(currentUrl);
+        const $ = load(page);
 
         const items: Array<{ title: string; link: string; description: string }> = [];
 
@@ -65,7 +65,7 @@ export const route: Route = {
         return {
             title: 'In development for Microsoft Intune',
             link: currentUrl,
-            item: items,
+            item: requireItems(items, 'features in development'),
         };
     },
 };

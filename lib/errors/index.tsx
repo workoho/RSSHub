@@ -7,6 +7,7 @@ import { config } from '@/config';
 import { getDebugInfo, setDebugInfo } from '@/utils/debug-info';
 import logger from '@/utils/logger';
 import { requestMetric } from '@/utils/otel';
+import { classifyFailure, reasonHeader, upstreamStatusHeader } from '@/utils/route-failure';
 import Error from '@/views/error';
 
 import NotFoundError from './types/not-found';
@@ -71,6 +72,11 @@ export const errorHandler: ErrorHandler = (error, ctx) => {
         default:
             ctx.status(503);
             break;
+    }
+    const failure = classifyFailure(error);
+    if (failure) {
+        ctx.header(reasonHeader, failure.reason);
+        failure.upstreamStatus && ctx.header(upstreamStatusHeader, String(failure.upstreamStatus));
     }
     const message = `${error.name}: ${errorMessage}`;
 

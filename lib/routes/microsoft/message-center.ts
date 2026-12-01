@@ -1,9 +1,10 @@
 import { load } from 'cheerio';
 
+import RouteFailureError from '@/errors/types/route-failure';
 import type { DataItem, Route } from '@/types';
 import { ViewType } from '@/types';
-import got from '@/utils/got';
 import { parseDate } from '@/utils/parse-date';
+import { fetchUpstream, requireItems } from '@/utils/route-failure';
 
 interface MessageCenterDetail {
     Name: string;
@@ -71,14 +72,16 @@ export const route: Route = {
 async function handler(ctx) {
     const limit = Number.parseInt(ctx.req.query('limit') ?? String(defaultLimit), 10);
     const pageSize = Number.isNaN(limit) || limit <= 0 ? defaultLimit : limit;
-    const { data: messages }: { data: MessageCenterMessage[] } = await got(dataUrl);
+    const messages = await fetchUpstream<MessageCenterMessage[]>(dataUrl, { responseType: 'json' });
 
     if (!Array.isArray(messages)) {
-        throw new TypeError('Failed to fetch Microsoft 365 Message Center archive data.');
+        throw new RouteFailureError('parse-error', 'The Microsoft 365 Message Center archive is not a list of messages.');
     }
 
-    const item = messages
-        .filter((message) => isMessageCenterMessage(message))
+    const item = requireItems(
+        messages.filter((message) => isMessageCenterMessage(message)),
+        'Message Center posts'
+    )
         .toSorted((a, b) => getTimestamp(b) - getTimestamp(a))
         .slice(0, pageSize)
         .map((message): DataItem => {
