@@ -1,12 +1,13 @@
 import type { CheerioAPI } from 'cheerio';
 import { load } from 'cheerio';
+import pMap from 'p-map';
 
 import cache from '@/utils/cache';
 import got from '@/utils/got';
 import { parseDate } from '@/utils/parse-date';
 
 const rootUrl = 'https://docs.easylife365.cloud';
-const changelogPathPattern = /^\/changelogs\/\d{4}\/\d{2}\/\d{2}\/([^/]+)\/[^/]+\/?$/;
+const changelogPathPattern = /^\/changelogs\/(\d{4})\/(\d{2})\/(\d{2})\/([^/]+)\/[^/]+\/?$/;
 
 const productMap: Record<string, string> = {
     collab: 'Collaboration',
@@ -16,42 +17,13 @@ const productMap: Record<string, string> = {
     tipster: 'Tipster',
 };
 
-function getProductFromLink(link: string) {
-    const match = new URL(link).pathname.match(changelogPathPattern);
-    if (!match) {
-        return '';
-    }
-
-    return productMap[match[1]] ?? match[1];
-}
-
-function parseDateFromLink(link: string) {
-    const match = link.match(/\/changelogs\/(\d{4})\/(\d{2})\/(\d{2})\//);
-    return match ? parseDate(`${match[1]}-${match[2]}-${match[3]}T00:00:00Z`) : undefined;
-}
-
-// Turns the Docusaurus post body into clean, self-contained HTML for feed readers.
-function getDescription($: CheerioAPI, link: string) {
+// Turns the Docusaurus post body into clean HTML for feed readers.
+// Relative links and image URLs are resolved by the output middleware.
+function getDescription($: CheerioAPI) {
     const body = $('#__blog-post-container').first();
-    if (!body.length) {
-        return '';
-    }
-
     body.find('a.hash-link').remove();
     body.find('[class]').removeAttr('class');
-    body.find('img').removeAttr('decoding').removeAttr('loading');
-    body.find('a[href]').each((_, el) => {
-        const href = $(el).attr('href');
-        if (href) {
-            $(el).attr('href', new URL(href, link).toString());
-        }
-    });
-    body.find('img[src]').each((_, el) => {
-        const src = $(el).attr('src');
-        if (src) {
-            $(el).attr('src', new URL(src, link).toString());
-        }
-    });
+    body.find('img').removeAttr('decoding loading');
 
     const availability = $('.product-intro li')
         .toArray()
@@ -74,36 +46,33 @@ export const route = {
         const response = await got(currentUrl);
         const $ = load(response.data);
 
-        const links = [
-            ...new Set(
-                $('a[href*="/changelogs/"]')
-                    .toArray()
-                    .map((el) => $(el).attr('href'))
-                    .filter((href): href is string => typeof href === 'string' && href.length > 0)
-                    .map((href) => new URL(href, rootUrl))
-                    .filter((url) => url.origin === rootUrl && changelogPathPattern.test(url.pathname))
-                    .map((url) => `${url.origin}${url.pathname.replace(/\/$/, '')}`)
-            ),
-        ];
+        const posts = new Map<string, RegExpMatchArray>();
+        for (const el of $('a[href*="/changelogs/"]').toArray()) {
+            const url = new URL($(el).attr('href') ?? '', rootUrl);
+            const match = url.pathname.match(changelogPathPattern);
+            if (url.origin === rootUrl && match) {
+                posts.set(`${url.origin}${url.pathname.replace(/\/$/, '')}`, match);
+            }
+        }
 
-        const item = await Promise.all(
-            links.map((link) =>
+        const item = await pMap(
+            [...posts],
+            ([link, [, yyyy, mm, dd, product]]) =>
                 cache.tryGet(link, async () => {
                     const detailResponse = await got(link);
                     const detail$ = load(detailResponse.data);
 
-                    const rawTitle = detail$('main h1').first().text().trim() || detail$('title').first().text().trim() || link.split('/').at(-1) || 'Untitled';
-                    const product = getProductFromLink(link);
-                    const datetime = detail$('main time[datetime]').first().attr('datetime');
+                    const rawTitle = detail$('main h1').first().text().trim() || detail$('title').first().text().trim() || link.split('/').at(-1);
+                    const datetime = detail$('main time[datetime]').first().attr('datetime') ?? `${yyyy}-${mm}-${dd}T00:00:00Z`;
 
                     return {
-                        title: product ? `${product}: ${rawTitle}` : rawTitle,
+                        title: `${productMap[product] ?? product}: ${rawTitle}`,
                         link,
-                        description: getDescription(detail$, link),
-                        pubDate: datetime ? parseDate(datetime) : parseDateFromLink(link),
+                        description: getDescription(detail$),
+                        pubDate: parseDate(datetime),
                     };
-                })
-            )
+                }),
+            { concurrency: 5 }
         );
 
         return {
